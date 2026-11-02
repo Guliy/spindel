@@ -10,6 +10,7 @@
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.yggdrasil :as ygg]
             [yggdrasil.adapters.datahike :as ydh]
+            [yggdrasil.adapters.datahike-cleanup :as cleanup]
             [yggdrasil.protocols :as yp])
   (:import [yggdrasil.adapters.datahike DatahikeOverlay]))
 
@@ -18,12 +19,21 @@
    :locator (subs (str (:fork-branch v)) 1)
    :parent-branch (subs (str (:parent-branch v)) 1)})
 
-(defmethod ygg/reopen-overlay :datahike [sid psys {:keys [locator parent-branch]}]
+(defmethod ygg/reopen-overlay :datahike [sid psys {:keys [locator parent-branch base-snapshot]}]
+  ;; The cleanup owner of yggdrasil takes the recorded branch: the branch
+  ;; exists, so `allocating!` and `allocated!` mark it as owned and allocate
+  ;; nothing. `discard!` of the overlay then removes that branch.
   (let [branch (keyword locator)]
     (when-not (contains? (set (yp/branches psys)) branch)
       (throw (ex-info "the recorded branch is missing" {:type ::missing :system sid})))
-    (ydh/->DatahikeOverlay psys (atom (yp/checkout psys branch)) branch
-                           (keyword parent-branch) :frozen)))
+    (let [owner (cleanup/owner (:conn psys) branch base-snapshot)
+          _     (cleanup/acquire! owner {:sync? true})
+          _     (cleanup/allocating! owner)
+          _     (cleanup/allocated! owner)
+          conn  (cleanup/connect-child! owner {:sync? true})
+          child (ydh/->DatahikeSystem conn (:system-name psys))]
+      (ydh/->DatahikeOverlay psys (atom child) branch (keyword parent-branch) :frozen
+                             base-snapshot conn owner))))
 
 (def ^:private schema
   [{:db/ident :x/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
