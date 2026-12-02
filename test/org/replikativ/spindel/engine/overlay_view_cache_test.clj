@@ -376,6 +376,46 @@
                                        [:whole :fork [[:drop :missing id]]]
                                        [:path :fork [:missing :x] :nil nil]])
                              [:n19 :n0 :n15 :n2])))))))
+  (testing "a key of the parent that is equal to a hidden key and has another hash"
+    ;; A Java list and a vector are equal, and their hashes differ. An array
+    ;; map finds one by the other; a hash map does not.
+    (let [listed (java.util.List/of 1)]
+      (is (= [1] listed))
+      (is (not= (hash [1]) (hash listed)))
+      (is (nil? (same-as-reference
+                 (vec (concat
+                       (mapcat (fn [id] [[:whole :fork [[:put :small id {:v 1}]]]
+                                         [:whole :fork [[:drop :small id]]]])
+                               [:n13 :n14 :n15 :n16 :n17 :n18 :n19 :x listed])
+                       [[:path :parent [:small [1]] :const :parent]
+                        [:read :fork [:small]]
+                        [:path :fork [:small :tick] :const 12]
+                        [:whole :fork [[:put :small :n13 {:v 2}]]]
+                        [:whole :fork [[:drop :small :tick]]]])))))))
+  (testing "two ids with the same hash: one goes and comes back"
+    (is (= (hash :spin-83367) (hash :spin-128690)))
+    (doseq [k [:nodes :missing :small :mid]]
+      (is (nil? (same-as-reference
+                 [[:whole :fork [[:put k :spin-83367 {:v 1}]]]
+                  [:whole :fork [[:put k :spin-128690 {:v 2}]]]
+                  [:deref :fork]
+                  [:whole :fork [[:drop k :spin-83367]]]
+                  [:whole :fork [[:put k :spin-83367 {:v 3}]]]
+                  [:deref :fork]
+                  [:whole :fork [[:drop k :spin-83367]]]
+                  [:path :fork [k :spin-83367] :const {:v 4}]]))
+          (str "under " k))))
+  (testing "two ids with the same hash: the fork hides the one of the parent and puts it back"
+    (is (nil? (same-as-reference
+               [[:path :parent [:nodes :spin-83367] :const {:v 1}]
+                [:path :parent [:nodes :spin-128690] :const {:v 2}]
+                [:deref :fork]
+                [:whole :fork [[:drop :nodes :spin-83367]]]
+                [:whole :fork [[:put :nodes :spin-83367 {:v 3}]]]
+                [:deref :fork]
+                [:whole :fork [[:drop :nodes :spin-83367]]]
+                [:path :fork [:nodes :spin-83367] :const {:v 4}]
+                [:path-2 :fork [:nodes :spin-128690 :f] [:nodes :spin-83367 :f] :const :const 5]]))))
   (testing "several entities that come and go over a small map of the parent"
     (is (nil? (same-as-reference
                (vec (concat

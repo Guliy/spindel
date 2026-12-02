@@ -542,7 +542,12 @@
            effective (-> []
                          (into (filter #(contains? overlay-value %)) (keys start))
                          (into (remove #(contains? start %)) entity-keys))]
-       (when (and (every? some? effective)
+       ;; Keywords only: a keyword is equal to itself and to no other value,
+       ;; so an array map and a hash map agree on which key they hold. Two
+       ;; other values can be equal with different hashes; an array map
+       ;; then finds the key that a hash map does not.
+       (when (and (every? keyword? (keys start))
+                  (every? keyword? entity-keys)
                   (every? #(contains? overlay-value %) effective))
          (let [ordered (sort hash-map-order effective)]
            (when (every? (fn [[a b]] (not (zero? (hash-map-order a b))))
@@ -575,13 +580,16 @@
 
   The entries of a hash map do not depend on the order of the writes. Two
   keys with the same 32-bit hash are the one exception: the hash map keeps
-  them in the order of their writes, so a carried map can iterate such a
-  pair in the other order than a build.
+  them in the order of their writes. A build writes an entity at its place
+  in the parent map or in the overlay. One `assoc` writes it last. The two
+  differ only for an entity that was removed and comes back: `revived?`,
+  the overlay held a tombstone for the id before this write. The first two
+  rules do not apply to such a write.
 
   The entity id must be a keyword and the maps must be plain: then one key
   has one key object. ClojureScript makes a new object for each
   `(keyword s)`, so there the function always returns nil."
-  [base overlay-value entities entity-id value]
+  [base overlay-value entities entity-id value revived?]
   #?(:cljs nil
      :clj
      (when (and (keyword? entity-id)
@@ -593,16 +601,20 @@
              base-size (if (map? base) (count base) 0)]
          (cond
            (full-replacement-map? overlay-value)
-           (when (and (plain-hash-map? overlay-value) (plain-hash-map? result))
+           (when (and (not revived?)
+                      (plain-hash-map? overlay-value)
+                      (plain-hash-map? result))
              result)
-
-           (plain-hash-map? base)
-           (when (plain-hash-map? result) result)
 
            (and (map? base) (not (plain-map? base)))
            nil
 
-           (and (<= base-size array-map-growth-limit)
+           (and (not revived?) (plain-hash-map? base))
+           (when (plain-hash-map? result) result)
+
+           (and (not revived?)
+                (not (plain-hash-map? base))
+                (<= base-size array-map-growth-limit)
                 (plain-hash-map? result)
                 (> (count result) array-map-growth-limit))
            result
@@ -612,6 +624,14 @@
            (built-entities base overlay-value (keys result))
 
            :else nil)))))
+
+(defn- revived?
+  "Whether a write of `value` for `entity-id` brings back an entity that the
+  overlay value `before` hides with a tombstone."
+  [before entity-id value]
+  (and (not (= deleted value))
+       (map? before)
+       (= deleted (get before entity-id))))
 
 (defn- carried-values
   "The value of each top key of the view of `next-ov` over `parent-state`,
@@ -640,7 +660,8 @@
                 base (base-value parent-state local-paths top-key)
                 entities (when (and (= 2 (count path)) (not (contains? rebuilt top-key)))
                            (delta-entities base (get next-ov top-key) (get view top-key)
-                                           (second path) value))]
+                                           (second path) value
+                                           (revived? (get ov top-key) (second path) value)))]
             (cond
               (contains? rebuilt top-key) [view rebuilt]
               (some? entities) [(assoc view top-key entities) rebuilt]
@@ -692,7 +713,8 @@
                                                 (sparse-entities? after)
                                                 (not (identical? entity not-held)))
                                        (delta-entities (base-value cached-parent local-paths top-key)
-                                                       after (get view top-key) entity-id entity))]
+                                                       after (get view top-key) entity-id entity
+                                                       (revived? before entity-id entity)))]
                         (if (some? entities)
                           (assoc view top-key entities)
                           (reduced nil))))
