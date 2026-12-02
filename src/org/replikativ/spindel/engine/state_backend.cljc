@@ -252,41 +252,90 @@
                (empty overlay-value))
              overlay-value))
 
+(def ^:private not-held
+  "The answer of a lookup in a map that does not hold the key. A private
+  object: no value of the state is identical to it."
+  #?(:clj (Object.) :cljs (js-obj)))
+
+(defn- plain-hash-map?
+  "Whether `m` is a hash map of the platform. The entries of such a map do
+  not depend on the order of the writes that made it. An array map, a sorted
+  map and a record do not give that guarantee."
+  [m]
+  #?(:clj (instance? clojure.lang.PersistentHashMap m)
+     :cljs (instance? PersistentHashMap m)))
+
+(defn- sparse-entities?
+  "Whether the overlay value `v` is a sparse entity map: its entities
+  override the entities of the parent, and the other entities show through."
+  [v]
+  (and (map? v) (not (record? v)) (not (full-replacement-map? v))))
+
+(defn- base-value
+  "The value that the parent gives to the view for `top-key`. A fork-local key
+  takes nothing from the parent."
+  [parent-state local-paths top-key]
+  (when-not (contains? local-paths top-key)
+    (get parent-state top-key)))
+
+(defn- merge-top-key
+  "Put the logical value of `top-key` into the view `state`. `base` is the
+  value of the parent (`base-value`), `overlay-value` is the value that the
+  overlay holds, `tomb?` is the tombstone flag of the overlay. The result
+  depends on these three inputs only."
+  [state tomb? top-key base overlay-value]
+  (cond
+    (= deleted overlay-value)
+    (dissoc state top-key)
+
+    (full-replacement-map? overlay-value)
+    (assoc state top-key (materialize tomb? overlay-value))
+
+    (record? overlay-value)
+    (assoc state top-key overlay-value)
+
+    (map? overlay-value)
+    (assoc state top-key
+           (reduce-kv (fn [entities entity-id entity-value]
+                        (if (= deleted entity-value)
+                          (dissoc entities entity-id)
+                          (assoc entities entity-id entity-value)))
+                      (if (map? base) base {})
+                      overlay-value))
+
+    :else
+    (assoc state top-key overlay-value)))
+
 (defn- merged-overlay-state
-  "Materialize the shallow entity-level overlay view, applying tombstones."
-  [parent-state overlay local-paths]
-  (reduce-kv
-   (fn [state top-key overlay-value]
-     (cond
-       (= deleted overlay-value)
-       (dissoc state top-key)
+  "Materialize the shallow entity-level overlay view, applying tombstones.
 
-       (full-replacement-map? overlay-value)
-       (assoc state top-key
-              (materialize (tombstones? overlay) overlay-value))
-
-       (record? overlay-value)
-       (assoc state top-key overlay-value)
-
-       (map? overlay-value)
-       (assoc state top-key
-              (reduce-kv (fn [entities entity-id entity-value]
-                           (if (= deleted entity-value)
-                             (dissoc entities entity-id)
-                             (assoc entities entity-id entity-value)))
-                         (if (map? (get state top-key))
-                           (get state top-key)
-                           {})
-                         overlay-value))
-
-       :else
-       (assoc state top-key overlay-value)))
-   ;; Fork-local top-level keys are authoritative in this layer. They were
-   ;; copied explicitly at fork creation (or initialized empty) and must never
-   ;; re-import values the parent registered afterward during a whole-state
-   ;; transaction.
-   (apply dissoc (or parent-state {}) local-paths)
-   overlay))
+  `cached` is an earlier view as `[parent-state overlay state]`, or nil. The
+  function copies the value of a top key from that view when the parent
+  value, the overlay value and the tombstone flag are the same objects as
+  then. A fork that holds many tombstones under one key then walks them only
+  when that key changes, not at each transaction."
+  ([parent-state overlay local-paths]
+   (merged-overlay-state parent-state overlay local-paths nil))
+  ([parent-state overlay local-paths [cached-parent cached-overlay cached-state]]
+   (let [tomb? (tombstones? overlay)
+         reuse? (and (some? cached-overlay)
+                     (= tomb? (tombstones? cached-overlay)))]
+     (reduce-kv
+      (fn [state top-key overlay-value]
+        (let [base (base-value parent-state local-paths top-key)]
+          (if (and reuse?
+                   (identical? overlay-value (get cached-overlay top-key not-held))
+                   (identical? base (base-value cached-parent local-paths top-key)))
+            (if (contains? cached-state top-key)
+              (assoc state top-key (get cached-state top-key))
+              (dissoc state top-key))
+            (merge-top-key state tomb? top-key base overlay-value))))
+      ;; Fork-local top-level keys are authoritative in this layer. They were
+      ;; copied explicitly at fork creation (or initialized empty) and must never
+      ;; re-import values the parent registered afterward during a whole-state
+      ;; transaction.
+      (apply dissoc (or parent-state {}) local-paths)
+      overlay))))
 
 (defn- entity-changes!
   "Add to the transient `acc` the entity-level changes between two versions of
@@ -414,13 +463,178 @@
   ;; root changes when any ancestor writes; a frozen parent's root is stable.
   ;; Concurrent computations may overwrite the cache in either order: every
   ;; use validates both inputs, including views computed in a retried CAS.
-  (let [[cached-parent cached-overlay cached-state] @cache]
+  (let [[cached-parent cached-overlay cached-state :as cached] @cache]
     (if (and (identical? parent-state cached-parent)
              (identical? overlay cached-overlay))
       cached-state
-      (let [state (merged-overlay-state parent-state overlay local-paths)]
+      ;; A miss rebuilds only the top keys that changed since the cached view.
+      (let [state (merged-overlay-state parent-state overlay local-paths cached)]
         (reset! cache [parent-state overlay state])
         state))))
+
+(defn- plain-map?
+  "Whether `m` is an array map or a hash map of the platform: not a sorted
+  map, not a record."
+  [m]
+  (or (plain-hash-map? m)
+      #?(:clj (instance? clojure.lang.PersistentArrayMap m)
+         :cljs (instance? PersistentArrayMap m))))
+
+(def ^:private array-map-limit
+  "An array map holds this number of entries at most. A larger plain map is
+  a hash map."
+  8)
+
+(defn- delta-entities
+  "The entity map of a top key after the overlay stored `value` for
+  `entity-id`: `entities`, the value of the view before, with one `assoc` or
+  one `dissoc`. `base` is the value of the parent, `overlay-value` the overlay
+  value after the write. Returns nil when a build of the key can give a map
+  of another kind or with another order of entries. The caller then builds
+  the key.
+
+  A build starts from `base`, or from `overlay-value` when that is a full
+  replacement, and applies the entities of the overlay. The two results are
+  the same when both are hash maps: the entries of a hash map do not depend
+  on the order of the writes. A build gives a hash map when its start is one,
+  or when its start is a plain map and the result holds more entries than an
+  array map can. Two keys with the same 32-bit hash are the one exception:
+  their order in a hash map follows the order of the writes.
+
+  The entity id must be a keyword. Two keys that are equal and not identical
+  can leave a different key object in the map."
+  [base overlay-value entities entity-id value]
+  (when (and (keyword? entity-id)
+             (plain-map? entities)
+             (map? overlay-value)
+             (not (record? overlay-value)))
+    (let [result (if (= deleted value)
+                   (dissoc entities entity-id)
+                   (assoc entities entity-id value))]
+      (when (and (plain-hash-map? result)
+                 (if (full-replacement-map? overlay-value)
+                   (plain-hash-map? overlay-value)
+                   (or (plain-hash-map? base)
+                       (and (or (not (map? base)) (plain-map? base))
+                            (> (count result) array-map-limit)))))
+        result))))
+
+(defn- carried-values
+  "The value of each top key of the view of `next-ov` over `parent-state`,
+  made from `merged` and the `changes` of one whole-state transaction.
+  `merged` is the view of the overlay before the transaction.
+
+  The cost is the number of changes. A build walks every entity that the
+  overlay holds, also every tombstone, and each transaction changes the
+  overlay, so each transaction paid that walk.
+
+  A change of one entity that `delta-entities` accepts is one `assoc` or
+  `dissoc`. Every other changed key is built again from the parent and
+  `next-ov`. The order of the top keys of the result has no meaning:
+  `merged-overlay-state` takes only the values from it. Returns nil when the
+  transaction changed the tombstone flag: the flag changes how a full
+  replacement reads, also under a key that the transaction did not touch."
+  [local-paths parent-state merged ov next-ov changes]
+  (when (= (tombstones? ov) (tombstones? next-ov))
+    (let [tomb? (tombstones? next-ov)]
+      (first
+       (reduce
+        (fn [[view rebuilt] [path value]]
+          (let [top-key (first path)
+                base (base-value parent-state local-paths top-key)
+                entities (when (and (= 2 (count path)) (not (contains? rebuilt top-key)))
+                           (delta-entities base (get next-ov top-key) (get view top-key)
+                                           (second path) value))]
+            (cond
+              (contains? rebuilt top-key) [view rebuilt]
+              (some? entities) [(assoc view top-key entities) rebuilt]
+              :else [(merge-top-key view tomb? top-key base (get next-ov top-key))
+                     (conj rebuilt top-key)])))
+        [merged #{}]
+        changes)))))
+
+(defn- carry-whole-state-view!
+  "Store the view of `next-ov` in `cache` after a whole-state transaction.
+  `merged-overlay-state` puts the carried values in the order of a build."
+  [cache local-paths parent-state merged ov next-ov changes]
+  (when (seq changes)
+    (when-some [values (carried-values local-paths parent-state merged ov next-ov changes)]
+      (reset! cache [parent-state next-ov
+                     (merged-overlay-state parent-state next-ov local-paths
+                                           [parent-state next-ov values])]))))
+
+(defn- carry-entity-writes!
+  "Keep the cached view current after a path write changed the entities
+  `touched` (pairs `[top-key entity-id]` of shared keys) and nothing else
+  under their top keys. `ov` is the overlay before the write, `next-ov` the
+  overlay after it.
+
+  The cached view takes the write only when it holds the value of the top
+  key from before the write, the overlay holds a sparse entity map before
+  and after, and `delta-entities` accepts the change. In every other case
+  the cache stays as it is, and the next read builds that top key again.
+
+  The new cache entry names an overlay that never existed: the cached one
+  with the new values of the touched keys. A reader compares each top key
+  with it (`merged-overlay-state`), so the entry is valid for those keys."
+  [cache local-paths ov next-ov touched]
+  (when (and (seq touched) (not (identical? ov next-ov)))
+    (let [[cached-parent cached-overlay cached-state :as cached] @cache]
+      (when (and (some? cached-overlay)
+                 (= (tombstones? cached-overlay) (tombstones? ov) (tombstones? next-ov)))
+        (let [view (reduce
+                    (fn [view [top-key entity-id]]
+                      (let [before (get ov top-key not-held)
+                            after (get next-ov top-key)
+                            entity (get after entity-id not-held)
+                            entities (when (and (identical? before (get cached-overlay top-key not-held))
+                                                (or (identical? before not-held) (sparse-entities? before))
+                                                (sparse-entities? after)
+                                                (not (identical? entity not-held)))
+                                       (delta-entities (base-value cached-parent local-paths top-key)
+                                                       after (get view top-key) entity-id entity))]
+                        (if (some? entities)
+                          (assoc view top-key entities)
+                          (reduced nil))))
+                    cached-state
+                    touched)]
+          (when (some? view)
+            (compare-and-set! cache cached
+                              [cached-parent
+                               (reduce (fn [overlay [top-key _]]
+                                         (assoc overlay top-key (get next-ov top-key)))
+                                       cached-overlay
+                                       touched)
+                               view])))))))
+
+(defn- shared-entity-paths
+  "The pairs `[top-key entity-id]` of the `paths` that write into an entity
+  of a shared key. Empty when one of the `paths` writes the whole value of
+  such a top key: that write changes more than the entity."
+  [local-paths paths]
+  (let [touched (into []
+                      (comp (filter #(and (>= (count %) 2)
+                                          (not (contains? local-paths (first %)))))
+                            (map (fn [path] [(first path) (second path)])))
+                      paths)
+        whole-keys (into #{} (comp (filter #(< (count %) 2)) (map first)) paths)]
+    (if (some #(contains? whole-keys (first %)) touched)
+      []
+      touched)))
+
+(defn- cached-entities
+  "The logical entity map of the shared key `top-key`, for a read of the
+  whole map: the value of the cached view when the cache holds it for this
+  parent value and this overlay value, else a merge of the two."
+  [cache top-key parent-value overlay-value]
+  (let [[cached-parent cached-overlay cached-state] @cache]
+    (if (and (some? cached-overlay)
+             (map? parent-value)
+             (identical? parent-value (get cached-parent top-key))
+             (identical? overlay-value (get cached-overlay top-key not-held))
+             (contains? cached-state top-key))
+      (get cached-state top-key)
+      (merge-entity-overlay parent-value overlay-value))))
 
 (defrecord OverlayBackend [overlay-atom parent-backend local-paths view-cache]
   PStateBackend
@@ -453,7 +667,10 @@
                      (map? overlay-val)
                      (not (record? overlay-val))
                      (not (full-replacement-map? overlay-val)))
-              (merge-entity-overlay
+              ;; The whole entity map: from the cached view when it is
+              ;; current, so the read does not walk every tombstone.
+              (cached-entities
+               view-cache (first path)
                (when parent-backend (backend-read parent-backend path))
                overlay-val)
               (materialize tomb? overlay-val))
@@ -470,24 +687,33 @@
       ;; both claim the same continuation. Removed inherited entities are
       ;; written as nil tombstones; omission would fall through to the parent
       ;; backend and resurrect the removed subscription/continuation.
-      (let [committed (volatile! nil)]
-        (swap! overlay-atom
-               (fn [ov]
-                 (let [parent-state (when parent-backend
-                                      ;; Recursively materialized by the
-                                      ;; overlay backend implementation.
-                                      (backend-deref parent-backend))
-                       merged (cached-overlay-state view-cache parent-state ov local-paths)
-                       new-state (f merged)
-                       changes (whole-state-changes merged new-state
-                                                    (replaced-top-key? parent-backend local-paths))]
-                   ;; Reset on every retry; only the invocation whose CAS commits
-                   ;; determines the auxiliary return value.
-                   (vreset! committed new-state)
-                   (reduce (fn [next-ov [changed-path value]]
-                             (flag-tombstone (assoc-in next-ov changed-path value) value))
-                           ov
-                           changes))))
+      (let [committed (volatile! nil)
+            ;; What the attempt saw and made: the inputs of the carried view.
+            attempt (volatile! nil)
+            next-ov (swap! overlay-atom
+                           (fn [ov]
+                             (let [parent-state (when parent-backend
+                                                  ;; Recursively materialized by the
+                                                  ;; overlay backend implementation.
+                                                  (backend-deref parent-backend))
+                                   merged (cached-overlay-state view-cache parent-state ov local-paths)
+                                   new-state (f merged)
+                                   changes (whole-state-changes merged new-state
+                                                                (replaced-top-key? parent-backend local-paths))
+                                   next-ov (reduce (fn [next-ov [changed-path value]]
+                                                     (flag-tombstone (assoc-in next-ov changed-path value) value))
+                                                   ov
+                                                   changes)]
+                               ;; Reset on every retry; only the invocation whose CAS commits
+                               ;; determines the auxiliary return value.
+                               (vreset! committed new-state)
+                               (vreset! attempt [parent-state merged ov next-ov changes])
+                               next-ov)))
+            [parent-state merged ov attempt-ov changes] @attempt]
+        ;; The next transaction reads its view from the cache. Without this
+        ;; step it builds the view again, because the overlay just changed.
+        (when (identical? next-ov attempt-ov)
+          (carry-whole-state-view! view-cache local-paths parent-state merged ov next-ov changes))
         @committed)
 
       ;; Non-empty path
@@ -506,49 +732,55 @@
                 entity-id (second path)
                 entity-path [top-key entity-id]
                 field-path (vec (drop 2 path))]
-            (let [v (get-in
-                     (swap! overlay-atom
-                            (fn [ov0]
-                              (let [tomb? (tombstones? ov0)
-                                    tombstoned? (and tomb? (= deleted (get-in ov0 path)))
-                                    has-deleted-ancestor? (and tomb? (deleted-ancestor? ov0 path))
-                                    ov (if has-deleted-ancestor?
-                                         (revive-deleted-path ov0 path)
-                                         ov0)
-                                    entities (owned-entities parent-backend local-paths ov top-key
-                                                             has-deleted-ancestor?)
-                                    local-entity (get entities entity-id ::not-found)
-                                    entity (if (and (= local-entity ::not-found)
-                                                    parent-backend
-                                                    (not has-deleted-ancestor?)
-                                                    (not (full-replacement-map? entities)))
-                                             (or (backend-read parent-backend entity-path)
-                                                 ::not-found)
-                                             local-entity)
-                                    current (if (= entity ::not-found)
-                                              ::not-found
-                                              (get-in entity field-path ::not-found))
-                                    new-val (f (when-not (= current ::not-found) current))]
-                                (cond
+            (let [before (volatile! nil)
+                  next-ov
+                  (swap! overlay-atom
+                         (fn [ov0]
+                              ;; Reset on every retry: the overlay that the
+                              ;; committed attempt started from.
+                           (vreset! before ov0)
+                           (let [tomb? (tombstones? ov0)
+                                 tombstoned? (and tomb? (= deleted (get-in ov0 path)))
+                                 has-deleted-ancestor? (and tomb? (deleted-ancestor? ov0 path))
+                                 ov (if has-deleted-ancestor?
+                                      (revive-deleted-path ov0 path)
+                                      ov0)
+                                 entities (owned-entities parent-backend local-paths ov top-key
+                                                          has-deleted-ancestor?)
+                                 local-entity (get entities entity-id ::not-found)
+                                 entity (if (and (= local-entity ::not-found)
+                                                 parent-backend
+                                                 (not has-deleted-ancestor?)
+                                                 (not (full-replacement-map? entities)))
+                                          (or (backend-read parent-backend entity-path)
+                                              ::not-found)
+                                          local-entity)
+                                 current (if (= entity ::not-found)
+                                           ::not-found
+                                           (get-in entity field-path ::not-found))
+                                 new-val (f (when-not (= current ::not-found) current))]
+                             (cond
                                   ;; Retain a tombstone when f leaves it absent.
-                                  (and tombstoned? (nil? new-val))
-                                  (flag-tombstone (assoc-in ov path deleted) deleted)
+                               (and tombstoned? (nil? new-val))
+                               (flag-tombstone (assoc-in ov path deleted) deleted)
 
                                   ;; Do not copy an inherited entity for a no-op
                                   ;; on one of its absent fields.
-                                  (and (= current ::not-found) (nil? new-val))
-                                  ov0
+                               (and (= current ::not-found) (nil? new-val))
+                               ov0
 
-                                  :else
+                               :else
                                   ;; Update the entity before installing it: one
                                   ;; rebuild of the overlay, including first CoW.
-                                  (assoc ov top-key
-                                         (assoc entities entity-id
-                                                (if (empty? field-path)
-                                                  new-val
-                                                  (assoc-in (when-not (= entity ::not-found) entity)
-                                                            field-path new-val))))))))
-                     path)]
+                               (assoc ov top-key
+                                      (assoc entities entity-id
+                                             (if (empty? field-path)
+                                               new-val
+                                               (assoc-in (when-not (= entity ::not-found) entity)
+                                                         field-path new-val))))))))
+                  v (get-in next-ov path)]
+              ;; The write changed one entity: the cached view takes it.
+              (carry-entity-writes! view-cache local-paths @before next-ov [entity-path])
               (when-not (= deleted v) v)))
 
           (and is-shared? parent-backend)
@@ -665,35 +897,43 @@
                                   (mark-full-replacement parent-val)
                                   parent-val))
                       ov)))))]
-      (swap! overlay-atom
-             (fn [ov]
-               (let [tombstoned-a? (= deleted (get-in ov path-a))
-                     tombstoned-b? (= deleted (get-in ov path-b))
-                     ov (-> ov (seed path-a) (seed path-b))
-                     read-local (fn [path]
-                                  (when-not (and (tombstones? ov) (deleted-ancestor? ov path))
-                                    (unmark-full-replacement (get-in ov path))))
-                     [a' b'] (f2 (read-local path-a) (read-local path-b))
-                     ;; f2 keeps a tombstoned target absent: keep the tombstone.
-                     va (cond
-                          (and tombstoned-a? (nil? a')) deleted
-                          ;; a whole map, shared or fork-local, is held as
-                          ;; a full replacement (read back unmarked above)
-                          (= 1 (count path-a))
-                          (mark-full-replacement a')
-                          :else a')
-                     vb (cond
-                          (and tombstoned-b? (nil? b')) deleted
-                          ;; a whole map, shared or fork-local, is held as
-                          ;; a full replacement (read back unmarked above)
-                          (= 1 (count path-b))
-                          (mark-full-replacement b')
-                          :else b')]
-                 (-> ov
-                     (assoc-in path-a va)
-                     (assoc-in path-b vb)
-                     (flag-tombstone va)
-                     (flag-tombstone vb))))))
+      (let [start (volatile! nil)
+            next-ov
+            (swap! overlay-atom
+                   (fn [ov0]
+                     ;; Reset on every retry: the overlay that the committed
+                     ;; attempt started from.
+                     (vreset! start ov0)
+                     (let [tombstoned-a? (= deleted (get-in ov0 path-a))
+                           tombstoned-b? (= deleted (get-in ov0 path-b))
+                           ov (-> ov0 (seed path-a) (seed path-b))
+                           read-local (fn [path]
+                                        (when-not (and (tombstones? ov) (deleted-ancestor? ov path))
+                                          (unmark-full-replacement (get-in ov path))))
+                           [a' b'] (f2 (read-local path-a) (read-local path-b))
+                           ;; f2 keeps a tombstoned target absent: keep the tombstone.
+                           va (cond
+                                (and tombstoned-a? (nil? a')) deleted
+                                ;; a whole map, shared or fork-local, is held as
+                                ;; a full replacement (read back unmarked above)
+                                (= 1 (count path-a))
+                                (mark-full-replacement a')
+                                :else a')
+                           vb (cond
+                                (and tombstoned-b? (nil? b')) deleted
+                                ;; a whole map, shared or fork-local, is held as
+                                ;; a full replacement (read back unmarked above)
+                                (= 1 (count path-b))
+                                (mark-full-replacement b')
+                                :else b')]
+                       (-> ov
+                           (assoc-in path-a va)
+                           (assoc-in path-b vb)
+                           (flag-tombstone va)
+                           (flag-tombstone vb)))))]
+        ;; The cached view takes the entities that the two paths changed.
+        (carry-entity-writes! view-cache local-paths @start next-ov
+                              (shared-entity-paths local-paths [path-a path-b]))))
     nil)
 
   (backend-deref [_]
