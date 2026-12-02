@@ -347,6 +347,10 @@
         ;; independent top keys it is the value of the parent (`base-value`).
         (let [base (get state top-key)]
           (if (and reuse?
+                   ;; A keyword is the same key in every map. Another value
+                   ;; can be equal to a key with another hash: an array map
+                   ;; and a hash map then give different answers for it.
+                   (keyword? top-key)
                    (identical? overlay-value (get cached-overlay top-key not-held))
                    (identical? base (base-value cached-parent local-paths top-key)))
             (if (contains? cached-state top-key)
@@ -588,8 +592,16 @@
 
   The entity id must be a keyword and the maps must be plain: then one key
   has one key object. ClojureScript makes a new object for each
-  `(keyword s)`, so there the function always returns nil."
-  [base overlay-value entities entity-id value revived?]
+  `(keyword s)`, so there the function always returns nil.
+
+  A build that starts from an array map uses two kinds of map: an array map
+  finds a key by equality, a hash map by its hash. Two values that are equal
+  with different hashes, for example a Java list and a vector, are one key
+  of the first and two keys of the second. So the last two rules apply only
+  when every key of the parent map is a keyword and `keyword-ids?` says that
+  every key of the overlay value is one. The first rule works on hash maps
+  only and needs neither."
+  [base overlay-value entities entity-id value revived? keyword-ids?]
   #?(:cljs nil
      :clj
      (when (and (keyword? entity-id)
@@ -612,9 +624,13 @@
            (and (not revived?) (plain-hash-map? base))
            (when (plain-hash-map? result) result)
 
+           (not keyword-ids?)
+           nil
+
            (and (not revived?)
                 (not (plain-hash-map? base))
                 (<= base-size array-map-growth-limit)
+                (or (not (map? base)) (every? keyword? (keys base)))
                 (plain-hash-map? result)
                 (> (count result) array-map-growth-limit))
            result
@@ -624,6 +640,15 @@
            (built-entities base overlay-value (keys result))
 
            :else nil)))))
+
+(defn- keyword-ids?
+  "Whether every key of the sparse entity map that the overlay holds under
+  `top-key` is a keyword. `weak-keys` names the top keys where a write put
+  another key. A fork-local key is never sure: `compare-and-set-state!`
+  writes it without a note."
+  [local-paths weak-keys top-key]
+  (and (not (contains? local-paths top-key))
+       (not (contains? weak-keys top-key))))
 
 (defn- revived?
   "Whether a write of `value` for `entity-id` brings back an entity that the
@@ -648,7 +673,7 @@
   `merged-overlay-state` takes only the values from it. Returns nil when the
   transaction changed the tombstone flag: the flag changes how a full
   replacement reads, also under a key that the transaction did not touch."
-  [local-paths parent-state merged ov next-ov changes]
+  [local-paths weak-keys parent-state merged ov next-ov changes]
   (when (and (= (tombstones? ov) (tombstones? next-ov))
              (independent-top-keys? parent-state ov)
              (independent-top-keys? parent-state next-ov))
@@ -661,8 +686,12 @@
                 entities (when (and (= 2 (count path)) (not (contains? rebuilt top-key)))
                            (delta-entities base (get next-ov top-key) (get view top-key)
                                            (second path) value
-                                           (revived? (get ov top-key) (second path) value)))]
+                                           (revived? (get ov top-key) (second path) value)
+                                           (keyword-ids? local-paths weak-keys top-key)))]
             (cond
+              ;; `merged-overlay-state` builds a top key that is not a
+              ;; keyword. No value is carried for it.
+              (not (keyword? top-key)) [view rebuilt]
               (contains? rebuilt top-key) [view rebuilt]
               (some? entities) [(assoc view top-key entities) rebuilt]
               :else [(merge-top-key view tomb? top-key base (get next-ov top-key))
@@ -673,9 +702,9 @@
 (defn- carry-whole-state-view!
   "Store the view of `next-ov` in `cache` after a whole-state transaction.
   `merged-overlay-state` puts the carried values in the order of a build."
-  [cache local-paths parent-state merged ov next-ov changes]
+  [cache local-paths weak-keys parent-state merged ov next-ov changes]
   (when (seq changes)
-    (when-some [values (carried-values local-paths parent-state merged ov next-ov changes)]
+    (when-some [values (carried-values local-paths weak-keys parent-state merged ov next-ov changes)]
       (reset! cache [parent-state next-ov
                      (merged-overlay-state parent-state next-ov local-paths
                                            [parent-state next-ov values])]))))
@@ -695,7 +724,7 @@
   The new cache entry names an overlay that never existed: the cached one
   with the new values of the touched keys. A reader compares each top key
   with it (`merged-overlay-state`), so the entry is valid for those keys."
-  [cache local-paths ov next-ov touched]
+  [cache local-paths weak-keys ov next-ov touched]
   (when (and (seq touched) (not (identical? ov next-ov)))
     (let [[cached-parent cached-overlay cached-state :as cached] @cache]
       (when (and (some? cached-overlay)
@@ -708,13 +737,15 @@
                       (let [before (get ov top-key not-held)
                             after (get next-ov top-key)
                             entity (get after entity-id not-held)
-                            entities (when (and (identical? before (get cached-overlay top-key not-held))
+                            entities (when (and (keyword? top-key)
+                                                (identical? before (get cached-overlay top-key not-held))
                                                 (or (identical? before not-held) (sparse-entities? before))
                                                 (sparse-entities? after)
                                                 (not (identical? entity not-held)))
                                        (delta-entities (base-value cached-parent local-paths top-key)
                                                        after (get view top-key) entity-id entity
-                                                       (revived? before entity-id entity)))]
+                                                       (revived? before entity-id entity)
+                                                       (keyword-ids? local-paths weak-keys top-key)))]
                         (if (some? entities)
                           (assoc view top-key entities)
                           (reduced nil))))
@@ -751,6 +782,7 @@
   [cache top-key parent-value overlay-value]
   (let [[cached-parent cached-overlay cached-state] @cache]
     (if (and (some? cached-overlay)
+             (keyword? top-key)
              (independent-top-keys? cached-parent cached-overlay)
              (map? parent-value)
              (identical? parent-value (get cached-parent top-key))
@@ -759,7 +791,21 @@
       (get cached-state top-key)
       (merge-entity-overlay parent-value overlay-value))))
 
-(defrecord OverlayBackend [overlay-atom parent-backend local-paths view-cache]
+(defn- note-weak-keys!
+  "Record in the atom `weak-keys` the top key of each of the `paths` that
+  names an entity with an id that is not a keyword. The caller runs this
+  before the overlay with that entity can be read, so `keyword-ids?` never
+  answers true for a sparse entity map that holds such an id."
+  [weak-keys paths]
+  (doseq [path paths]
+    (when (and (>= (count path) 2)
+               (not (keyword? (second path)))
+               (not (contains? @weak-keys (first path))))
+      (swap! weak-keys conj (first path)))))
+
+;; `weak-keys` is an atom with the set of the top keys where the overlay can
+;; hold a sparse entity map with a key that is not a keyword (`keyword-ids?`).
+(defrecord OverlayBackend [overlay-atom parent-backend local-paths view-cache weak-keys]
   PStateBackend
 
   (backend-read [this path]
@@ -831,12 +877,14 @@
                                ;; determines the auxiliary return value.
                                (vreset! committed new-state)
                                (vreset! attempt [parent-state merged ov next-ov changes])
+                               (note-weak-keys! weak-keys (map first changes))
                                next-ov)))
             [parent-state merged ov attempt-ov changes] @attempt]
         ;; The next transaction reads its view from the cache. Without this
         ;; step it builds the view again, because the overlay just changed.
         (when (identical? next-ov attempt-ov)
-          (carry-whole-state-view! view-cache local-paths parent-state merged ov next-ov changes))
+          (carry-whole-state-view! view-cache local-paths @weak-keys
+                                   parent-state merged ov next-ov changes))
         @committed)
 
       ;; Non-empty path
@@ -856,6 +904,7 @@
                 entity-path [top-key entity-id]
                 field-path (vec (drop 2 path))]
             (let [before (volatile! nil)
+                  _ (note-weak-keys! weak-keys [path])
                   next-ov
                   (swap! overlay-atom
                          (fn [ov0]
@@ -903,7 +952,7 @@
                                                          field-path new-val))))))))
                   v (get-in next-ov path)]
               ;; The write changed one entity: the cached view takes it.
-              (carry-entity-writes! view-cache local-paths @before next-ov [entity-path])
+              (carry-entity-writes! view-cache local-paths @weak-keys @before next-ov [entity-path])
               (when-not (= deleted v) v)))
 
           (and is-shared? parent-backend)
@@ -1021,6 +1070,7 @@
                                   parent-val))
                       ov)))))]
       (let [start (volatile! nil)
+            _ (note-weak-keys! weak-keys [path-a path-b])
             next-ov
             (swap! overlay-atom
                    (fn [ov0]
@@ -1055,7 +1105,7 @@
                            (flag-tombstone va)
                            (flag-tombstone vb)))))]
         ;; The cached view takes the entities that the two paths changed.
-        (carry-entity-writes! view-cache local-paths @start next-ov
+        (carry-entity-writes! view-cache local-paths @weak-keys @start next-ov
                               (shared-entity-paths local-paths [path-a path-b]))))
     nil)
 
@@ -1151,7 +1201,15 @@
      (->OverlayBackend (atom (if (holds-tombstone? initial-overlay)
                                (with-meta initial-overlay (assoc (meta initial-overlay) tombstones-key true))
                                initial-overlay))
-                       parent-backend local-paths (atom nil)))))
+                       parent-backend local-paths (atom nil)
+                       ;; A sparse entity map of the initial overlay can
+                       ;; hold any key.
+                       (atom (into #{}
+                                   (keep (fn [[k v]]
+                                           (when (and (sparse-entities? v)
+                                                      (not-every? keyword? (keys v)))
+                                             k)))
+                                   initial-overlay))))))
 
 ;; =============================================================================
 ;; Safe Printing (prevent circular reference overflow)

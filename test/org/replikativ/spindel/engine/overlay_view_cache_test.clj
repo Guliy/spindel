@@ -89,15 +89,20 @@
   {:extra (with-meta (sorted-map-by any-case-compare "b" {:v 2} "a" {:v 1}) {:note 1})
    :wide (sorted-map-by any-case-compare :Alpha {:v 1})})
 
+(def ^:private java-list
+  "A key that is equal to the vector `[1]` and has another hash. An array map
+  holds the two as one key, a hash map as two keys."
+  (java.util.List/of 1))
+
 (def ^:private top-keys
   "`:NODES` and `:MISSING` are other keys than `:nodes` and `:missing` in a
   plain state, and the same keys in a sorted state."
   [:nodes :NODES :small :mid :big-array :wide :sorted :row :flag :missing :MISSING
-   :extra :await-conts :pending-callbacks])
+   :extra :await-conts :pending-callbacks java-list [1]])
 
 (def ^:private ids
   [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :Alpha :alpha
-   "Alpha" "ALPHA" "beta" 1])
+   "Alpha" "ALPHA" "beta" 1 java-list [1]])
 
 (def ^:private read-paths
   (vec (concat (map vector top-keys)
@@ -392,6 +397,47 @@
                         [:path :fork [:small :tick] :const 12]
                         [:whole :fork [[:put :small :n13 {:v 2}]]]
                         [:whole :fork [[:drop :small :tick]]]])))))))
+  (testing "a live key and a tombstone of the fork that are equal with other hashes"
+    ;; Seven keyword keys in the parent (`:mid`). The live Java list makes
+    ;; eight entries, the next keyword turns the array map into a hash map,
+    ;; and the tombstone of the equal vector then does not find the list.
+    (let [listed (java.util.List/of 1)]
+      (is (nil? (same-as-reference
+                 (vec (concat
+                       (mapcat (fn [id] [[:whole :fork [[:put :mid id {:v 1}]]]
+                                         [:whole :fork [[:drop :mid id]]]])
+                               [:n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :n0])
+                       [[:whole :fork [[:put :mid [1] {:v 2}]]]
+                        [:whole :fork [[:drop :mid [1]]]]
+                        [:whole :fork [[:put :mid listed :live]]]
+                        [:read :fork [:mid]]
+                        [:whole :fork [[:put :mid :n13 {:v 3}]]]
+                        [:whole :fork [[:put :mid :n14 {:v 4}]]]
+                        [:path :fork [:mid :n15] :const {:v 5}]])))))))
+  (testing "a Java list of the parent and a tombstone of the equal vector"
+    (let [listed (java.util.List/of 1)]
+      (is (nil? (same-as-reference
+                 (vec (concat
+                       [[:path :parent [:small listed] :const :parent]
+                        [:whole :fork [[:put :small [1] {:v 1}]]]
+                        [:whole :fork [[:drop :small [1]]]]]
+                       (mapcat (fn [id] [[:whole :fork [[:put :small id {:v 1}]]]
+                                         [:read :fork [:small]]])
+                               [:n13 :n14 :n15 :n16 :n17 :n18 :n19])
+                       [[:whole :fork [[:drop :small :n13]]]
+                        [:path :fork [:small :n13] :const {:v 2}]])))))))
+  (testing "two top keys that are equal with other hashes"
+    (let [listed (java.util.List/of 1)]
+      (is (nil? (same-as-reference
+                 [[:path :parent [listed :p] :const 0]
+                  [:path :fork [listed :from-list] :const 1]
+                  [:path :fork [[1] :from-vec] :const 2]
+                  [:deref :fork]
+                  [:read :fork [listed]]
+                  [:read :fork [[1]]]
+                  [:whole :fork [[:put listed :n0 3]]]
+                  [:read :fork [listed]]
+                  [:deref :fork]])))))
   (testing "two ids with the same hash: one goes and comes back"
     (is (= (hash :spin-83367) (hash :spin-128690)))
     (doseq [k [:nodes :missing :small :mid]]
