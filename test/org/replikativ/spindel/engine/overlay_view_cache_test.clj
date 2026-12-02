@@ -90,19 +90,35 @@
    :wide (sorted-map-by any-case-compare :Alpha {:v 1})})
 
 (def ^:private java-list
-  "A key that is equal to the vector `[1]` and has another hash. An array map
-  holds the two as one key, a hash map as two keys."
-  (java.util.List/of 1))
+  "A key that is equal to the vector `[12]` and has another hash. An array
+  map holds the two as one key. A hash map holds them as two keys, and still
+  finds one by the other in a slot that holds one entry: the two hashes and
+  the hash of `:slot-182` have the same low five bits."
+  (java.util.List/of 12))
+
+(defn- slot
+  "The slot of the key `k` in the root node of a hash map: the low five bits
+  of its hash."
+  [k]
+  (bit-and (hash k) 31))
+
+(def ^:private keyword-of-slot
+  "One keyword for each of the 32 slots."
+  (reduce (fn [m i]
+            (let [k (keyword (str "k" i))]
+              (if (contains? m (slot k)) m (assoc m (slot k) k))))
+          {}
+          (range 2000)))
 
 (def ^:private top-keys
   "`:NODES` and `:MISSING` are other keys than `:nodes` and `:missing` in a
   plain state, and the same keys in a sorted state."
   [:nodes :NODES :small :mid :big-array :wide :sorted :row :flag :missing :MISSING
-   :extra :await-conts :pending-callbacks java-list [1]])
+   :extra :await-conts :pending-callbacks java-list [12]])
 
 (def ^:private ids
-  [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :Alpha :alpha
-   "Alpha" "ALPHA" "beta" 1 java-list [1]])
+  [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :Alpha :alpha :slot-182
+   "Alpha" "ALPHA" "beta" 1 java-list [12]])
 
 (def ^:private read-paths
   (vec (concat (map vector top-keys)
@@ -438,6 +454,39 @@
                   [:whole :fork [[:put listed :n0 3]]]
                   [:read :fork [listed]]
                   [:deref :fork]])))))
+  (testing "a Java list in a hash map of the parent and a tombstone of the equal vector"
+    ;; A hash map finds the list by the vector while the two share a slot
+    ;; that holds one entry. A keyword of the same slot splits it.
+    (is (= (slot [12]) (slot java-list) (slot :slot-182)))
+    (is (nil? (same-as-reference
+               [[:whole :fork [[:put :nodes [12] {:v 1}]]]
+                [:whole :fork [[:drop :nodes [12]]]]
+                [:path :parent [:nodes java-list] :const :parent]
+                [:read :fork [:nodes java-list]]
+                [:deref :fork]
+                [:whole :fork [[:put :nodes :slot-182 :new]]]
+                [:whole :fork [[:put :nodes :n13 {:v 2}]]]
+                [:read :fork [:nodes java-list]]
+                [:path :fork [:nodes :n14] :const {:v 3}]
+                [:read :fork [:nodes]]]))))
+  (testing "a Java list in a full replacement of the fork"
+    (let [others (vals (dissoc keyword-of-slot (slot java-list)))
+          fifteen (take 15 others)
+          whole (into {java-list :java} (map (fn [k] [k {:v 1}])) fifteen)]
+      (is (instance? clojure.lang.PersistentHashMap whole))
+      (is (nil? (same-as-reference
+                 (vec (concat
+                       [[:path :fork [:nodes] :const whole]
+                        [:deref :fork]]
+                       (map (fn [k] [:whole :fork [[:drop :nodes k]]]) (take 10 fifteen))
+                       [[:read :fork [:nodes [12]]]
+                        [:whole :fork [[:put :nodes (nth others 15) {:v 2}]]]
+                        [:read :fork [:nodes [12]]]
+                        [:read :fork [:nodes java-list]]
+                        [:whole :fork [[:put :nodes :slot-182 {:v 3}]]]
+                        [:read :fork [:nodes [12]]]
+                        [:path :fork [:nodes (nth others 16)] :const {:v 4}]
+                        [:read :fork [:nodes]]])))))))
   (testing "two ids with the same hash: one goes and comes back"
     (is (= (hash :spin-83367) (hash :spin-128690)))
     (doseq [k [:nodes :missing :small :mid]]
