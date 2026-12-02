@@ -16,11 +16,13 @@
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
+            [org.replikativ.spindel.effects.await :refer [await]]
             [org.replikativ.spindel.engine.context :as ctx]
             [org.replikativ.spindel.engine.core :as ec]
             [org.replikativ.spindel.engine.state-backend :as backend]
             [org.replikativ.spindel.engine.state-backend-reference :as reference]
-            [org.replikativ.spindel.spin.core :as spin-core]))
+            [org.replikativ.spindel.spin.core :as spin-core]
+            [org.replikativ.spindel.spin.cps :refer [spin]]))
 
 ;; =============================================================================
 ;; The two backends
@@ -73,32 +75,48 @@
   {:nodes (into {} (map (fn [i] [(keyword (str "n" i)) {:v i}])) (range 12))
    :small {:n0 {:v 0} :n1 {:v 1} :n2 {:v 2}}
    :mid (into (array-map) (map (fn [i] [(keyword (str "m" i)) {:v i}])) (range 7))
+   ;; An array map that never grew: it holds more entries than a grown one can.
+   :big-array (apply array-map (mapcat (fn [i] [(keyword (str "n" i)) {:v i}]) (range 14)))
+   ;; A hash map of the parent under a sorted sparse map of the fork.
+   :wide (into {:Alpha {:v 0}} (map (fn [i] [(keyword (str "w" i)) {:v i}])) (range 13))
    :sorted (sorted-map-by any-case-compare "Alpha" {:v 1} "beta" {:v 2})
    :row (->Row 1)
    :flag true})
 
 (def ^:private initial-overlay
-  "A sparse sorted map with metadata under a key that the parent does not hold."
-  {:extra (with-meta (sorted-map-by any-case-compare "b" {:v 2} "a" {:v 1}) {:note 1})})
+  "Two sparse sorted maps: one with metadata under a key that the parent does
+  not hold, one over a hash map of the parent."
+  {:extra (with-meta (sorted-map-by any-case-compare "b" {:v 2} "a" {:v 1}) {:note 1})
+   :wide (sorted-map-by any-case-compare :Alpha {:v 1})})
 
 (def ^:private top-keys
-  [:nodes :small :mid :sorted :row :flag :missing :extra :await-conts :pending-callbacks])
+  "`:NODES` and `:MISSING` are other keys than `:nodes` and `:missing` in a
+  plain state, and the same keys in a sorted state."
+  [:nodes :NODES :small :mid :big-array :wide :sorted :row :flag :missing :MISSING
+   :extra :await-conts :pending-callbacks])
 
 (def ^:private ids
-  [:n0 :n1 :n2 :n13 :n14 :x "Alpha" "ALPHA" "beta" 1])
+  [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :Alpha :alpha
+   "Alpha" "ALPHA" "beta" 1])
 
 (def ^:private read-paths
   (vec (concat (map vector top-keys)
                (for [k top-keys id ids] [k id])
                (for [k top-keys id [:n0 :n13 "Alpha"]] [k id :f]))))
 
-(defn- world [impl]
-  (let [parent ((:atom impl) parent-state)
+(defn- world
+  "The backends of one trial. With `sorted-root?` the state of the parent is
+  a sorted map that does not see the case of a top key."
+  [impl sorted-root?]
+  (let [state (if sorted-root?
+                (into (sorted-map-by any-case-compare) parent-state)
+                parent-state)
+        parent ((:atom impl) state)
         fork ((:overlay impl) parent initial-overlay)]
     {:parent parent
      :fork fork
      :nested ((:overlay impl) fork)
-     :frozen ((:overlay impl) ((:immutable impl) parent-state))
+     :frozen ((:overlay impl) ((:immutable impl) state))
      :mismatches (atom [])}))
 
 ;; =============================================================================
@@ -213,8 +231,8 @@
 (defn- run
   "The results of `ops` on a new world of `impl`, and a full observation at
   the end. An observation moves the cache, so it runs only where `ops` asks."
-  [impl ops]
-  (let [w (world impl)
+  [impl ops sorted-root?]
+  (let [w (world impl sorted-root?)
         results (mapv #(run-op impl w %) ops)]
     {:results (conj results (observe impl w))
      :mismatches @(:mismatches w)}))
@@ -232,15 +250,17 @@
 
 (defn- same-as-reference
   "nil when `ops` give the same results on both backends and the cached view
-  equals a build. Else the first difference."
-  [ops]
-  (let [now (run current ops)
-        then (run frozen-copy ops)]
-    (cond
-      (seq (:mismatches now)) {:cache-differs-from-build (first (:mismatches now))}
-      (not= (:results now) (:results then))
-      (let [d (first-difference (:results now) (:results then))]
-        (assoc d :op (get (vec ops) (first (:at d)) :final-observation))))))
+  equals a build. Else the first difference. `sorted-root?` selects the
+  sorted state of the parent (`world`)."
+  ([ops] (same-as-reference ops false))
+  ([ops sorted-root?]
+   (let [now (run current ops sorted-root?)
+         then (run frozen-copy ops sorted-root?)]
+     (cond
+       (seq (:mismatches now)) {:cache-differs-from-build (first (:mismatches now))}
+       (not= (:results now) (:results then))
+       (let [d (first-difference (:results now) (:results then))]
+         (assoc d :op (get (vec ops) (first (:at d)) :final-observation)))))))
 
 ;; =============================================================================
 ;; Generators
@@ -254,10 +274,16 @@
   (gen/frequency [[6 (gen/return :fork)] [2 (gen/return :nested)] [1 (gen/return :frozen)]]))
 
 (def ^:private gen-key
-  (gen/frequency [[5 (gen/return :nodes)] [5 (gen/elements top-keys)]]))
+  "Most writes go to a few keys, so the fork holds many entities and
+  tombstones under each of them: a hash map of the parent (`:nodes`), no
+  value of the parent (`:missing`), and array maps of the parent."
+  (gen/frequency [[5 (gen/return :nodes)] [4 (gen/return :missing)]
+                  [3 (gen/elements [:small :mid :big-array :wide])]
+                  [4 (gen/elements top-keys)]]))
 
 (def ^:private gen-id
-  (gen/frequency [[5 (gen/elements [:n0 :n1 :n2 :n13 :n14 :x])] [2 (gen/elements ids)]]))
+  (gen/frequency [[6 (gen/elements [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19 :x])]
+                  [2 (gen/elements ids)]]))
 
 (def ^:private gen-entity
   (gen/one-of [(gen/fmap (fn [n] {:v n}) (gen/choose 0 3))
@@ -302,15 +328,67 @@
 (deftest random-writes-read-the-same-as-on-the-reference
   (let [result (tc/quick-check
                 1500
-                (prop/for-all [ops (gen/vector gen-op 1 40)]
-                              (nil? (same-as-reference ops)))
+                (prop/for-all [ops (gen/vector gen-op 1 40)
+                               sorted-root? (gen/frequency [[5 (gen/return false)]
+                                                            [1 (gen/return true)]])]
+                              (nil? (same-as-reference ops sorted-root?)))
                 :seed 20261202)]
     (is (:pass? result)
         (when-not (:pass? result)
-          (let [ops (first (:smallest (:shrunk result)))]
-            (pr-str {:ops ops :difference (same-as-reference ops)}))))))
+          (let [[ops sorted-root?] (:smallest (:shrunk result))]
+            (pr-str {:ops ops
+                     :sorted-root? sorted-root?
+                     :difference (same-as-reference ops sorted-root?)}))))))
 
 (deftest named-cases-read-the-same-as-on-the-reference
+  (testing "a sorted sparse map of the fork that treats two keywords as one key"
+    (is (nil? (same-as-reference
+               [[:deref :fork]
+                [:path :fork [:wide :alpha] :const {:v 2}]
+                [:read :fork [:wide]]
+                [:whole :fork [[:put :wide :Alpha {:v 3}]]]
+                [:deref :fork]]))))
+  (testing "a sorted state of the parent that treats two top keys as one key"
+    (is (nil? (same-as-reference
+               [[:path :fork [:missing :n0] :const {:v 1}]
+                [:path :fork [:MISSING :n1] :const {:v 2}]
+                [:deref :fork]
+                [:whole :fork [[:put :NODES :n13 {:v 3}]]]
+                [:whole :fork [[:drop :nodes :n0]]]
+                [:read :fork [:nodes]]]
+               true))))
+  (testing "an array map of the parent that holds more entries than a grown one"
+    (is (nil? (same-as-reference
+               [[:deref :fork]
+                [:whole :fork [[:put :big-array :x {:v 1}]]]
+                [:whole :fork [[:drop :big-array :x]]]
+                [:whole :fork [[:put :big-array :n0 {:v 2}]]]
+                [:path :fork [:big-array :n1] :nil nil]]))))
+  (testing "one entity that comes and goes over no parent value, among many tombstones"
+    (is (nil? (same-as-reference
+               (vec (concat
+                     (mapcat (fn [id] [[:whole :fork [[:put :missing id {:v 1}]]]
+                                       [:whole :fork [[:drop :missing id]]]])
+                             [:n0 :n1 :n2 :n13 :n14 :n15 :n16 :n17 :n18 :n19])
+                     (mapcat (fn [id] [[:whole :fork [[:put :missing id {:v 2}]]]
+                                       [:path :fork [:missing :x] :const {:v 3}]
+                                       [:read :fork [:missing]]
+                                       [:whole :fork [[:drop :missing id]]]
+                                       [:path :fork [:missing :x] :nil nil]])
+                             [:n19 :n0 :n15 :n2])))))))
+  (testing "several entities that come and go over a small map of the parent"
+    (is (nil? (same-as-reference
+               (vec (concat
+                     (mapcat (fn [id] [[:whole :fork [[:put :small id {:v 1}]]]
+                                       [:whole :fork [[:drop :small id]]]])
+                             [:n13 :n14 :n15 :n16 :n17 :n18 :n19 :x :n0 :n1])
+                     [[:whole :fork [[:put :small :n19 {:v 2}]]]
+                      [:whole :fork [[:put :small :n13 {:v 2}]]]
+                      [:path :fork [:small :n16] :const {:v 2}]
+                      [:whole :fork [[:put :small :n0 {:v 2}]]]
+                      [:read :fork [:small]]
+                      [:whole :fork [[:drop :small :n13] [:put :small :x {:v 2}]]]
+                      [:whole :fork [[:put :small :n1 {:v 2}]]]]))))))
   (testing "two keys of a hash map that are one key of the sorted parent map"
     (is (nil? (same-as-reference
                [[:path :fork [:sorted "A"] :const {:v 1}]
@@ -386,6 +464,32 @@
                                [:path-2 :fork [:nodes :n1 :f] [:pending-callbacks :x] :const :const i]
                                [:read :fork [:nodes]]])
                             (range 30))))))))
+
+;; =============================================================================
+;; The order of a hash map
+;; =============================================================================
+
+(deftest hash-map-order-is-the-iteration-order-of-a-hash-map
+  (let [hash-map-order @#'backend/hash-map-order
+        spin-keys (mapv #(keyword (str "spin-" %)) (range 60000))
+        ;; A hash map keeps two keys with the same hash in the order of their
+        ;; writes. The function gives no order for them.
+        distinct-hash (->> spin-keys (group-by hash) vals (filter #(= 1 (count %))) (map first))]
+    (testing "two keys with the same 32-bit hash have no order"
+      (is (= (hash :spin-83367) (hash :spin-128690)))
+      (is (zero? (hash-map-order :spin-83367 :spin-128690))))
+    (testing "the order does not depend on the size or on the history of the map"
+      (doseq [n [9 40 700 20000]]
+        (let [ks (take n distinct-hash)
+              grown (into {} (map (fn [k] [k 1])) ks)
+              ;; another history: more keys in another order, then removed
+              shrunk (reduce dissoc
+                             (into {} (map (fn [k] [k 1])) (reverse (take (* 2 n) distinct-hash)))
+                             (drop n (take (* 2 n) distinct-hash)))]
+          (is (instance? clojure.lang.PersistentHashMap grown))
+          (is (= (sort hash-map-order ks) (keys grown)))
+          (is (= (sort hash-map-order ks) (keys shrunk)))
+          (is (= (keys grown) (map first (reduce-kv (fn [acc k v] (conj acc [k v])) [] grown)))))))))
 
 ;; =============================================================================
 ;; The cost
@@ -526,6 +630,45 @@
 
 (defn- node-tombstones [context]
   (count (filter keyword? (vals (:nodes @(:overlay-atom (:backend context)))))))
+
+(defn- run-awaiting-spins!
+  "Create `n` spins in `context` that each await a spin of their own, and
+  wait for each. An await records a dependency under `:spin-tracking` and
+  removes it again."
+  [context n]
+  (ec/with-context context
+    (dotimes [i n]
+      (deref (spin (inc (await (spin i)))) 5000 :timeout))))
+
+(defn- held-tombstones
+  "The tombstones that the overlay of `context` holds under all top keys."
+  [context]
+  (let [deleted @#'backend/deleted]
+    (reduce + (for [v (vals @(:overlay-atom (:backend context)))
+                    :when (and (map? v) (not (record? v)))]
+                (count (filter #(= deleted %) (vals v)))))))
+
+(deftest finished-awaits-of-a-fork-do-not-slow-the-next-spins
+  (doseq [kept-in-root [0 50]]
+    (testing (str "the root keeps " kept-in-root " spins")
+      (let [root (ctx/create-execution-context)]
+        (try
+          (let [kept (run-spins! root kept-in-root)
+                fork (ctx/fork-context root)]
+            (run-awaiting-spins! fork 1500)
+            (loop [attempts 150]
+              (when (and (pos? attempts) (< (held-tombstones fork) 2000))
+                (System/gc)
+                (Thread/sleep 20)
+                (recur (dec attempts))))
+            (let [held (held-tombstones fork)
+                  walked (walked-tombstones #(run-awaiting-spins! fork 200))]
+              (is (>= held 2000) "the fork holds the tombstones of the finished spins")
+              (is (< walked (* 20 held))
+                  (str "200 spins walk the tombstones in fewer than 20 builds: " walked))
+              (is (= kept-in-root (count kept)))))
+          (finally
+            (ctx/stop-context! root)))))))
 
 (deftest finished-spins-of-a-fork-do-not-slow-the-next-spins
   (let [root (ctx/create-execution-context)]

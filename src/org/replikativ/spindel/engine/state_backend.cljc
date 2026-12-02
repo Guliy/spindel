@@ -265,6 +265,24 @@
   #?(:clj (instance? clojure.lang.PersistentHashMap m)
      :cljs (instance? PersistentHashMap m)))
 
+(defn- plain-map?
+  "Whether `m` is an array map or a hash map of the platform: not a sorted
+  map, not a record. Two keys of a plain map are one key only when they are
+  equal."
+  [m]
+  (or (plain-hash-map? m)
+      #?(:clj (instance? clojure.lang.PersistentArrayMap m)
+         :cljs (instance? PersistentArrayMap m))))
+
+(defn- independent-top-keys?
+  "Whether the value of each top key of the view depends on that key only.
+  This holds when the state of the parent and the overlay are plain maps. A
+  sorted state with its own comparator can treat two top keys as one: a
+  build then merges their values, and no cached value of one key is valid."
+  [parent-state overlay]
+  (and (or (nil? parent-state) (plain-map? parent-state))
+       (plain-map? overlay)))
+
 (defn- sparse-entities?
   "Whether the overlay value `v` is a sparse entity map: its entities
   override the entities of the parent, and the other entities show through."
@@ -312,17 +330,22 @@
   `cached` is an earlier view as `[parent-state overlay state]`, or nil. The
   function copies the value of a top key from that view when the parent
   value, the overlay value and the tombstone flag are the same objects as
-  then. A fork that holds many tombstones under one key then walks them only
-  when that key changes, not at each transaction."
+  then, and the top keys are independent (`independent-top-keys?`). A fork
+  that holds many tombstones under one key then walks them only when that
+  key changes, not at each transaction."
   ([parent-state overlay local-paths]
    (merged-overlay-state parent-state overlay local-paths nil))
   ([parent-state overlay local-paths [cached-parent cached-overlay cached-state]]
    (let [tomb? (tombstones? overlay)
          reuse? (and (some? cached-overlay)
-                     (= tomb? (tombstones? cached-overlay)))]
+                     (= tomb? (tombstones? cached-overlay))
+                     (independent-top-keys? parent-state overlay)
+                     (independent-top-keys? cached-parent cached-overlay))]
      (reduce-kv
       (fn [state top-key overlay-value]
-        (let [base (base-value parent-state local-paths top-key)]
+        ;; The value in the state that the build made so far. With
+        ;; independent top keys it is the value of the parent (`base-value`).
+        (let [base (get state top-key)]
           (if (and reuse?
                    (identical? overlay-value (get cached-overlay top-key not-held))
                    (identical? base (base-value cached-parent local-paths top-key)))
@@ -472,52 +495,123 @@
         (reset! cache [parent-state overlay state])
         state))))
 
-(defn- plain-map?
-  "Whether `m` is an array map or a hash map of the platform: not a sorted
-  map, not a record."
-  [m]
-  (or (plain-hash-map? m)
-      #?(:clj (instance? clojure.lang.PersistentArrayMap m)
-         :cljs (instance? PersistentArrayMap m))))
-
-(def ^:private array-map-limit
-  "An array map holds this number of entries at most. A larger plain map is
-  a hash map."
+(def ^:private array-map-growth-limit
+  "An array map that takes a new key when it holds this number of entries
+  becomes a hash map."
   8)
+
+(def ^:private small-build-limit
+  "`built-entities` runs only when the parent map and the result hold this
+  number of entries or fewer together."
+  64)
+
+#?(:clj
+   (defn- hash-map-order
+     "Compare the keys `a` and `b` by their place in the iteration of a hash
+  map of the JVM. Returns 0 for two keys with the same 32-bit hash: the hash
+  map keeps such keys in the order of their writes.
+
+  A hash map is a trie over the hash, five bits at each level, from the low
+  bits up. Each node iterates its slots in rising order. So the place of a
+  key against another key depends on the two hashes only, not on the other
+  keys of the map."
+     [a b]
+     (let [ha (bit-and (long (hash a)) 0xFFFFFFFF)
+           hb (bit-and (long (hash b)) 0xFFFFFFFF)]
+       (loop [shift 0]
+         (if (> shift 30)
+           0
+           (let [c (compare (bit-and (unsigned-bit-shift-right ha shift) 31)
+                            (bit-and (unsigned-bit-shift-right hb shift) 31))]
+             (if (zero? c) (recur (+ shift 5)) c)))))))
+
+#?(:clj
+   (defn- built-entities
+     "The entity map that a build gives for the parent value `base` and the
+  sparse hash map `overlay-value`, when the result holds the keys
+  `entity-keys`. The cost is the size of `base` and of the result, not the
+  size of the overlay. Returns nil when the order of two keys is not known.
+
+  A build applies every entity of the overlay to `base`, in the iteration
+  order of the overlay. A tombstone of a key that `base` does not hold
+  changes nothing. So the build is the same when it applies only the other
+  entities: each key of `base` that the overlay holds, and each key of the
+  result that `base` does not hold. `hash-map-order` gives their order."
+     [base overlay-value entity-keys]
+     (let [start (if (map? base) base {})
+           effective (-> []
+                         (into (filter #(contains? overlay-value %)) (keys start))
+                         (into (remove #(contains? start %)) entity-keys))]
+       (when (and (every? some? effective)
+                  (every? #(contains? overlay-value %) effective))
+         (let [ordered (sort hash-map-order effective)]
+           (when (every? (fn [[a b]] (not (zero? (hash-map-order a b))))
+                         (partition 2 1 ordered))
+             (reduce (fn [entities k]
+                       (let [v (get overlay-value k)]
+                         (if (= deleted v)
+                           (dissoc entities k)
+                           (assoc entities k v))))
+                     start
+                     ordered)))))))
 
 (defn- delta-entities
   "The entity map of a top key after the overlay stored `value` for
-  `entity-id`: `entities`, the value of the view before, with one `assoc` or
-  one `dissoc`. `base` is the value of the parent, `overlay-value` the overlay
-  value after the write. Returns nil when a build of the key can give a map
-  of another kind or with another order of entries. The caller then builds
-  the key.
+  `entity-id`, made without a walk of the overlay. `entities` is the value of
+  the view before, `base` the value of the parent, `overlay-value` the
+  overlay value after the write. Returns nil when the function cannot prove
+  that a build of the key gives the same map, of the same kind and with the
+  same order of entries. The caller then builds the key.
 
   A build starts from `base`, or from `overlay-value` when that is a full
-  replacement, and applies the entities of the overlay. The two results are
-  the same when both are hash maps: the entries of a hash map do not depend
-  on the order of the writes. A build gives a hash map when its start is one,
-  or when its start is a plain map and the result holds more entries than an
-  array map can. Two keys with the same 32-bit hash are the one exception:
-  their order in a hash map follows the order of the writes.
+  replacement, and applies the entities of the overlay.
 
-  The entity id must be a keyword. Two keys that are equal and not identical
-  can leave a different key object in the map."
+  - When the build starts from a hash map, its result is a hash map with the
+    same entries as `entities` after one `assoc` or `dissoc`.
+  - When the build starts from an array map that can still grow into a hash
+    map, and the result holds more entries than that limit, the build gives
+    a hash map too.
+  - Else `built-entities` runs the build on the entities that can change it.
+
+  The entries of a hash map do not depend on the order of the writes. Two
+  keys with the same 32-bit hash are the one exception: the hash map keeps
+  them in the order of their writes, so a carried map can iterate such a
+  pair in the other order than a build.
+
+  The entity id must be a keyword and the maps must be plain: then one key
+  has one key object. ClojureScript makes a new object for each
+  `(keyword s)`, so there the function always returns nil."
   [base overlay-value entities entity-id value]
-  (when (and (keyword? entity-id)
-             (plain-map? entities)
-             (map? overlay-value)
-             (not (record? overlay-value)))
-    (let [result (if (= deleted value)
-                   (dissoc entities entity-id)
-                   (assoc entities entity-id value))]
-      (when (and (plain-hash-map? result)
-                 (if (full-replacement-map? overlay-value)
-                   (plain-hash-map? overlay-value)
-                   (or (plain-hash-map? base)
-                       (and (or (not (map? base)) (plain-map? base))
-                            (> (count result) array-map-limit)))))
-        result))))
+  #?(:cljs nil
+     :clj
+     (when (and (keyword? entity-id)
+                (plain-map? entities)
+                (plain-map? overlay-value))
+       (let [result (if (= deleted value)
+                      (dissoc entities entity-id)
+                      (assoc entities entity-id value))
+             base-size (if (map? base) (count base) 0)]
+         (cond
+           (full-replacement-map? overlay-value)
+           (when (and (plain-hash-map? overlay-value) (plain-hash-map? result))
+             result)
+
+           (plain-hash-map? base)
+           (when (plain-hash-map? result) result)
+
+           (and (map? base) (not (plain-map? base)))
+           nil
+
+           (and (<= base-size array-map-growth-limit)
+                (plain-hash-map? result)
+                (> (count result) array-map-growth-limit))
+           result
+
+           (and (plain-hash-map? overlay-value)
+                (<= (+ base-size (count result)) small-build-limit))
+           (built-entities base overlay-value (keys result))
+
+           :else nil)))))
 
 (defn- carried-values
   "The value of each top key of the view of `next-ov` over `parent-state`,
@@ -535,7 +629,9 @@
   transaction changed the tombstone flag: the flag changes how a full
   replacement reads, also under a key that the transaction did not touch."
   [local-paths parent-state merged ov next-ov changes]
-  (when (= (tombstones? ov) (tombstones? next-ov))
+  (when (and (= (tombstones? ov) (tombstones? next-ov))
+             (independent-top-keys? parent-state ov)
+             (independent-top-keys? parent-state next-ov))
     (let [tomb? (tombstones? next-ov)]
       (first
        (reduce
@@ -571,8 +667,9 @@
 
   The cached view takes the write only when it holds the value of the top
   key from before the write, the overlay holds a sparse entity map before
-  and after, and `delta-entities` accepts the change. In every other case
-  the cache stays as it is, and the next read builds that top key again.
+  and after, the top keys are independent, and `delta-entities` accepts the
+  change. In every other case the cache stays as it is, and the next read
+  builds that top key again.
 
   The new cache entry names an overlay that never existed: the cached one
   with the new values of the touched keys. A reader compares each top key
@@ -581,7 +678,10 @@
   (when (and (seq touched) (not (identical? ov next-ov)))
     (let [[cached-parent cached-overlay cached-state :as cached] @cache]
       (when (and (some? cached-overlay)
-                 (= (tombstones? cached-overlay) (tombstones? ov) (tombstones? next-ov)))
+                 (= (tombstones? cached-overlay) (tombstones? ov) (tombstones? next-ov))
+                 (independent-top-keys? cached-parent cached-overlay)
+                 (plain-map? ov)
+                 (plain-map? next-ov))
         (let [view (reduce
                     (fn [view [top-key entity-id]]
                       (let [before (get ov top-key not-held)
@@ -629,6 +729,7 @@
   [cache top-key parent-value overlay-value]
   (let [[cached-parent cached-overlay cached-state] @cache]
     (if (and (some? cached-overlay)
+             (independent-top-keys? cached-parent cached-overlay)
              (map? parent-value)
              (identical? parent-value (get cached-parent top-key))
              (identical? overlay-value (get cached-overlay top-key not-held))
