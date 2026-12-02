@@ -487,6 +487,25 @@
                         [:read :fork [:nodes [12]]]
                         [:path :fork [:nodes (nth others 16)] :const {:v 4}]
                         [:read :fork [:nodes]]])))))))
+  (testing "one transaction that writes a keyword id and a Java list into a full replacement"
+    (let [others (vals (dissoc keyword-of-slot (slot java-list)))
+          fifteen (take 15 others)
+          whole (into {} (map (fn [k] [k {:v 1}])) fifteen)]
+      (is (instance? clojure.lang.PersistentHashMap whole))
+      (is (nil? (same-as-reference
+                 (vec (concat
+                       [[:path :fork [:nodes] :const whole]
+                        [:deref :fork]
+                        [:whole :fork [[:put :nodes (first fifteen) {:v 2}]]]
+                        [:whole :fork [[:put :nodes (second fifteen) {:v 3}]
+                                       [:put :nodes java-list :java]]]]
+                       (map (fn [k] [:whole :fork [[:drop :nodes k]]]) (take 10 fifteen))
+                       [[:whole :fork [[:put :nodes (nth others 15) {:v 4}]]]
+                        [:read :fork [:nodes [12]]]
+                        [:read :fork [:nodes java-list]]
+                        [:whole :fork [[:put :nodes (nth others 16) {:v 5}]]]
+                        [:path-2 :fork [:nodes (nth others 17) :f] [:nodes [12] :f] :const :const 6]
+                        [:read :fork [:nodes]]])))))))
   (testing "two ids with the same hash: one goes and comes back"
     (is (= (hash :spin-83367) (hash :spin-128690)))
     (doseq [k [:nodes :missing :small :mid]]

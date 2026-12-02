@@ -650,26 +650,28 @@
   [m]
   (reduce-kv (fn [_ k _] (if (keyword? k) true (reduced false))) true m))
 
-(defn- checked-keyword-keys?
-  "`keyword-keys?` of the map `m`, with a memory of the last answer for
+#?(:clj
+   (defn- checked-keyword-keys?
+     "`keyword-keys?` of the map `m`, with a memory of the last answer for
   `top-key` in the atom `key-checks`. The answer for the map object that was
-  checked last is also the answer for `m` when `m` is that object, or when
-  `m` came from `before`, that object, by writes of keyword keys. A walk of
-  a large parent map then runs once for each change of that map."
-  [key-checks slot top-key before m]
-  (let [[checked answer] (get-in @key-checks [slot top-key])]
-    (cond
-      (and (some? checked) (identical? checked m))
-      answer
+  checked last is also the answer for `m` when `m` is that object. It is
+  the answer too when `m` came from that object by writes of keyword keys
+  only: the caller then gives that object as `before`, else nil. A walk of
+  a large parent map then runs once for each change of that map.
 
-      (and (some? checked) (identical? checked before))
-      (do (swap! key-checks assoc-in [slot top-key] [m answer])
-          answer)
-
-      :else
-      (let [answer (keyword-keys? m)]
-        (swap! key-checks assoc-in [slot top-key] [m answer])
-        answer))))
+  The memory holds the map by a weak reference: it does not keep a map
+  that the state no longer holds."
+     [key-checks slot top-key before m]
+     (let [[reference answer] (get-in @key-checks [slot top-key])
+           checked (when reference (.get ^java.lang.ref.WeakReference reference))
+           remember! (fn [answer]
+                       (swap! key-checks assoc-in [slot top-key]
+                              [(java.lang.ref.WeakReference. m) answer])
+                       answer)]
+       (cond
+         (and (some? checked) (identical? checked m)) answer
+         (and (some? checked) (some? before) (identical? checked before)) (remember! answer)
+         :else (remember! (keyword-keys? m))))))
 
 (defn- sure-keys
   "What `delta-entities` may assume about the keys under `top-key`.
@@ -682,13 +684,22 @@
     keyword.
   - `:replacement-keywords?`: a delay; every key of the full replacement
     `overlay-after` is a keyword. `overlay-before` is the overlay value
-    before the write."
-  [{:keys [local-paths weak-keys key-checks]} top-key base overlay-before overlay-after]
-  {:sparse-keywords? (and (not (contains? local-paths top-key))
-                          (not (contains? weak-keys top-key)))
-   :base-keywords? (delay (checked-keyword-keys? key-checks :base top-key base base))
-   :replacement-keywords? (delay (checked-keyword-keys? key-checks :replacement top-key
-                                                        overlay-before overlay-after))})
+    before the write. `keyword-writes?` says that this write put only
+    keyword ids under `top-key`: only then the answer for `overlay-before`
+    is the answer for `overlay-after`.
+
+  ClojureScript carries no change (`delta-entities`), so it needs no answer."
+  [{:keys [local-paths weak-keys key-checks]} top-key base
+   overlay-before overlay-after keyword-writes?]
+  #?(:cljs nil
+     :clj
+     {:sparse-keywords? (and (not (contains? local-paths top-key))
+                             (not (contains? weak-keys top-key)))
+      :base-keywords? (delay (checked-keyword-keys? key-checks :base top-key base base))
+      :replacement-keywords? (delay (checked-keyword-keys?
+                                     key-checks :replacement top-key
+                                     (when keyword-writes? overlay-before)
+                                     overlay-after))}))
 
 (defn- revived?
   "Whether a write of `value` for `entity-id` brings back an entity that the
@@ -717,7 +728,14 @@
   (when (and (= (tombstones? ov) (tombstones? next-ov))
              (independent-top-keys? parent-state ov)
              (independent-top-keys? parent-state next-ov))
-    (let [tomb? (tombstones? next-ov)]
+    (let [tomb? (tombstones? next-ov)
+          ;; The top keys under which this transaction wrote an entity id
+          ;; that is not a keyword.
+          other-ids (into #{}
+                          (comp (map first)
+                                (filter #(and (= 2 (count %)) (not (keyword? (second %)))))
+                                (map first))
+                          changes)]
       (first
        (reduce
         (fn [[view rebuilt] [path value]]
@@ -728,7 +746,8 @@
                                            (second path) value
                                            (revived? (get ov top-key) (second path) value)
                                            (sure-keys notes top-key base
-                                                      (get ov top-key) (get next-ov top-key))))]
+                                                      (get ov top-key) (get next-ov top-key)
+                                                      (not (contains? other-ids top-key)))))]
             (cond
               ;; `merged-overlay-state` builds a top key that is not a
               ;; keyword. No value is carried for it.
@@ -786,7 +805,8 @@
                                        (let [base (base-value cached-parent local-paths top-key)]
                                          (delta-entities base after (get view top-key) entity-id entity
                                                          (revived? before entity-id entity)
-                                                         (sure-keys notes top-key base before after))))]
+                                                         (sure-keys notes top-key base before after
+                                                                    (every? #(keyword? (second %)) touched)))))]
                         (if (some? entities)
                           (assoc view top-key entities)
                           (reduced nil))))
